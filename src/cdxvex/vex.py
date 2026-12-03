@@ -40,8 +40,11 @@ RESPONSES = (
 )
 VERSION_STATUS = ("affected", "unaffected", "unknown")
 
-_BOMREF = re.compile(r"[A-Za-z0-9._:@/\s-]+\Z")
-_VERSION = re.compile(r"[0-9]+(?:\.[0-9]+){0,2}\Z")
+_BOMREF = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._:@/-]*[A-Za-z0-9])?\Z")
+_VERSION = re.compile(
+    r"(?:0|[1-9][0-9]*)"
+    r"(?:\.(?:0|[1-9][0-9]*)){0,2}\Z"
+)
 _MAX_REF = 128
 
 
@@ -64,6 +67,10 @@ def parse_analysis(analysis):
     if state not in STATES:
         raise ValueError("unknown VEX state: %r" % (state,))
     justification = analysis.get("justification")
+    if justification is not None and justification not in JUSTIFICATIONS:
+        raise ValueError("unknown justification: %r" % (justification,))
+    if state == "not_affected" and justification is None:
+        raise ValueError("not_affected analysis needs a justification")
     detail = analysis.get("detail")
     if detail is not None and (not isinstance(detail, str) or not detail):
         raise ValueError("detail must be a non-empty string")
@@ -115,7 +122,7 @@ def version_in_range(version, spec):
         elif operator == "<=":
             ok = current <= target
         elif operator == "<":
-            ok = current <= target
+            ok = current < target
         else:
             ok = current == target
         if not ok:
@@ -150,6 +157,10 @@ def link_components(vulnerabilities, components):
             if not isinstance(affect, dict):
                 raise ValueError("affects must be mappings")
             ref = parse_bomref(affect.get("ref"))
+            if ref not in known:
+                raise ValueError(
+                    "affect references an unknown component: %r" % (ref,)
+                )
             if ref in refs:
                 raise ValueError("duplicate affect reference: %r" % (ref,))
             refs.append(ref)
@@ -159,9 +170,22 @@ def link_components(vulnerabilities, components):
 
 def _signature(vulnerability):
     affects = []
-    for affect in vulnerability["affects"]:
+    seen_refs = set()
+    raw_affects = vulnerability.get("affects")
+    if not isinstance(raw_affects, (list, tuple)) or not raw_affects:
+        raise ValueError("vulnerability has no affects")
+    for affect in raw_affects:
+        if not isinstance(affect, dict):
+            raise ValueError("affects must be mappings")
+        ref = parse_bomref(affect.get("ref"))
+        if ref in seen_refs:
+            raise ValueError("duplicate affect reference: %r" % (ref,))
+        seen_refs.add(ref)
         statuses = []
-        for entry in affect["versions"]:
+        entries = affect.get("versions")
+        if not isinstance(entries, (list, tuple)) or not entries:
+            raise ValueError("affect needs version entries")
+        for entry in entries:
             if not isinstance(entry, dict) or set(entry) - {"version", "range", "status"}:
                 raise ValueError("version entries need version, range or status")
             status = entry.get("status")
@@ -175,7 +199,7 @@ def _signature(vulnerability):
             else:
                 raise ValueError("version entry needs a version or a range")
             statuses.append((label, status))
-        affects.append((parse_bomref(affect["ref"]), tuple(sorted(statuses))))
+        affects.append((ref, tuple(sorted(statuses))))
     analysis = parse_analysis(vulnerability.get("analysis"))
     return (tuple(sorted(affects)), analysis["state"], analysis["justification"])
 
@@ -194,6 +218,8 @@ def dedupe_reports(vulnerabilities):
             raise ValueError("vulnerability needs an id")
         signature = _signature(vulnerability)
         if identifier in seen:
+            if seen[identifier] != signature:
+                raise ValueError("conflicting reports for %s" % identifier)
             continue
         seen[identifier] = signature
         reports.append(vulnerability)
@@ -230,7 +256,11 @@ def open_review(document):
 
 
 def _parse_document(document):
-    refs = [parse_bomref(item.get("bom-ref")) for item in document["components"]]
+    refs = []
+    for item in document["components"]:
+        if not isinstance(item, dict):
+            raise ValueError("components must be mappings")
+        refs.append(parse_bomref(item.get("bom-ref")))
     if len(refs) != len(set(refs)):
         raise ValueError("component references must be unique")
     vulnerabilities = document["vulnerabilities"]
@@ -245,10 +275,14 @@ def _parse_document(document):
         affects = vulnerability.get("affects")
         if not isinstance(affects, (list, tuple)) or not affects:
             raise ValueError("vulnerability %s has no affects" % identifier)
+        seen_refs = set()
         for affect in affects:
             if not isinstance(affect, dict):
                 raise ValueError("affects must be mappings")
-            parse_bomref(affect.get("ref"))
+            ref = parse_bomref(affect.get("ref"))
+            if ref in seen_refs:
+                raise ValueError("duplicate affect reference: %r" % (ref,))
+            seen_refs.add(ref)
             versions = affect.get("versions")
             if not isinstance(versions, (list, tuple)) or not versions:
                 raise ValueError("affect needs version entries")
@@ -278,8 +312,8 @@ def advance_review(session, stage, payload=None):
         raise ValueError("unknown stage")
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target <= current:
-        raise ValueError("VEX stages advance one step at a time")
+    if target != current + 1:
+        raise ValueError("VEX stages advance exactly one step at a time")
     state = copy.deepcopy(session)
     document = state["document"]
     if stage == "parsed":
@@ -303,6 +337,8 @@ def advance_review(session, stage, payload=None):
                     statuses.add(entry["status"])
             if analysis["state"] == "exploitable" and "affected" not in statuses:
                 raise ValueError("exploitable needs at least one affected version")
+            if analysis["state"] == "not_affected" and "affected" in statuses:
+                raise ValueError("not_affected entries cannot carry affected status")
             summary[analysis["state"]] = summary.get(analysis["state"], 0) + 1
         state["reports"] = reports
         state["summary"] = summary
